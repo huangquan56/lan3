@@ -9,6 +9,30 @@ except ImportError:
     zbar = None
 
 
+# ===== 摄像头统一入口（固定曝光/白平衡，避免画面忽明忽暗）=====
+CAM_INDEX = 10       # 摄像头索引：板子上实测只有 10 能读到帧；换设备后按 ls /dev/video* 调
+CAM_WIDTH = 640
+CAM_HEIGHT = 480
+CAM_EXPOSURE = -6    # 手动曝光值：越小越暗，按现场光线调；设 None 表示不设置
+CAM_GAIN = 64        # 手动增益：按现场光线调
+
+
+def open_camera(index=None):
+    # 所有取帧的地方都走这里，保证曝光/白平衡一致，画面不会一会暗一会亮
+    if index is None:
+        index = CAM_INDEX
+    cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAM_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAM_HEIGHT)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
+    cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)   # V4L2 约定：0.25=手动曝光
+    cap.set(cv2.CAP_PROP_AUTO_WB, 0)            # 关自动白平衡
+    if CAM_EXPOSURE is not None:
+        cap.set(cv2.CAP_PROP_EXPOSURE, CAM_EXPOSURE)
+    cap.set(cv2.CAP_PROP_GAIN, CAM_GAIN)
+    return cap
+
+
 QR_ALT_PAT = re.compile(r"^([0-9]+)\+([0-9]+)\+([0-9]+)$")
 
 _zbar_scanner = None     # zbar 解码器（懒加载，全局复用）
@@ -158,9 +182,7 @@ def read_QR_one(timeout_sec=8):                      #对外调用
     TASK_c=None
     last_data=''
     stable_frame=0
-    cap=cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH,640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT,480)
+    cap=open_camera()
     start=time.time()
     while time.time()-start<timeout_sec:
         ret,frame=cap.read()
@@ -189,9 +211,7 @@ def read_QR_one(timeout_sec=8):                      #对外调用
 
 
 if __name__=="__main__":         #调试
-    cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap = open_camera()
 
     while True:
         ret, frame = cap.read()

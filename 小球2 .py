@@ -11,6 +11,18 @@ DEBUG=False
 # 串口参数默认走 serial_link.py 里的配置（/dev/ttyS3，9600，8N1）
 # 如需修改端口或波特率，直接改 serial_link.py 顶部的 SERIAL_PORT / BAUDRATE
 
+# ===== 通用识别过滤：防误识别人体/腿（形状 + 面积上下限 + ROI）=====
+ROI = None          # 识别区域 (x1, y1, x2, y2)；None = 整幅画面。
+                    # 例：只看画面中部一横条 (120, 60, 520, 300)，腿/身体多在下方，可避开
+MAX_AREA = 20000    # 面积上限：超过视为人体/大块，直接排除（按画面大小调）
+MIN_FILL = 0.60     # 圆形度 = 轮廓面积 / 最小外接圆面积；圆球≈0.78~1，腿/身体≈0.3~0.5
+MIN_ASPECT = 0.6    # 外接框 宽/高 下限
+MAX_ASPECT = 1.7    # 外接框 宽/高 上限
+
+# ===== 深蓝/浅蓝判别（都先按"蓝色"找，再按亮部像素占比分深浅）=====
+BLUE_ALL_RANGE = [[np.array([85, 80, 60]), np.array([130, 255, 255])]]  # 蓝色总范围
+BLUE_LIGHT_V = 170        # 蓝色目标中 V(亮度)>=该值的像素占比 >=50% → 浅蓝，否则深蓝
+
 # TASK_a 编号对应颜色：1=红  2=绿  3=蓝
 # 格式：{任务编号: (下限HSV, 上限HSV)}
 COLOR_MAP = {
@@ -82,13 +94,42 @@ def get_mask(hsv,ranges):
     for low, high in ranges:
         m = cv2.inRange(hsv, low, high)
         mask_total = cv2.bitwise_or(mask_total, m)
+    # 闭运算填掉小球底部阴影造成的空洞，避免轮廓缺口影响圆度判断
+    mask_total = cv2.morphologyEx(mask_total, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     return mask_total
+
+def get_roi(frame):
+    # 按 ROI 裁剪；返回 (裁剪图, 横向偏移, 纵向偏移)，偏移用于把坐标还原到整幅画面
+    if ROI is None:
+        return frame, 0, 0
+    x1, y1, x2, y2 = ROI
+    return frame[y1:y2, x1:x2], x1, y1
+
+def is_target(cnt, min_area, shape=True):
+    # 面积上下限 +（可选）圆形度 + 长宽比：排除腿/身体等非球状目标
+    a = cv2.contourArea(cnt)
+    if a < min_area or a > MAX_AREA:
+        return False
+    if not shape:
+        # 桶/转盘物体等非球形目标：只卡面积，不卡形状
+        return True
+    (_, _), r = cv2.minEnclosingCircle(cnt)
+    if r <= 0:
+        return False
+    if a / (np.pi * r * r) < MIN_FILL:
+        return False
+    _, _, w, h = cv2.boundingRect(cnt)
+    if h == 0:
+        return False
+    if not (MIN_ASPECT <= w / float(h) <= MAX_ASPECT):
+        return False
+    return True
 
 def qiu():#只检测
     if 二维码2.TASK_a not in COLOR_MAP:
         return False
     ranges=COLOR_MAP[二维码2.TASK_a]
-    cap = cv2.VideoCapture(0)
+    cap = 二维码2.open_camera()
     if not cap.isOpened():
         return False
     stable_frame=0
@@ -97,13 +138,13 @@ def qiu():#只检测
         ret, frame = cap.read()
         if not ret:
             continue
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        roi, ox, oy = get_roi(frame)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         mask = get_mask(hsv,ranges)
         contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
         have_target=False
         for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if area >= MIN:
+            if is_target(cnt, MIN):
                 have_target=True
                 break
         if have_target:
@@ -127,7 +168,7 @@ def qiu_xy(link):
 
     # 只识别TASK_a指定的一种颜色，不会同时识别三个颜色
     ranges = COLOR_MAP[二维码2.TASK_a]
-    cap = cv2.VideoCapture(0)
+    cap = 二维码2.open_camera()
     if not cap.isOpened():
         send(link, CMD_STOP)
         send(link, "T2_fail_cam")
@@ -148,12 +189,13 @@ def qiu_xy(link):
             # 摄像头与爪子有横向偏移时，在这里补偿，例如 mid_x = frame_width//2 - 20
 
         # 移动过程中也持续识别，不再要求先静止或连续多帧防抖
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        roi, ox, oy = get_roi(frame)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         mask = get_mask(hsv, ranges)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-        # 过滤小噪点，并选择面积最大的目标小球
-        valid_cnts = [cnt for cnt in contours if cv2.contourArea(cnt) >= MIN]
+        # 过滤小噪点 + 形状，并选择面积最大的目标小球
+        valid_cnts = [cnt for cnt in contours if is_target(cnt, MIN)]
         if not valid_cnts:
             # 暂时没看到目标：不发送新命令，让电控保持当前移动搜索状态
             continue
@@ -162,7 +204,7 @@ def qiu_xy(link):
         M = cv2.moments(max_cnt)
         if M["m00"] == 0:
             continue
-        target_cx = int(M["m10"] / M["m00"])
+        target_cx = int(M["m10"] / M["m00"]) + ox
 
         # 一旦发现目标，先通知电控停车，再根据中心位置决定下一步
         send(link, CMD_STOP)
@@ -192,7 +234,7 @@ def qiu_xy(link):
     return "ok2"
 
 def find_box(link):
-    cap = cv2.VideoCapture(0)
+    cap = 二维码2.open_camera()
     if not cap.isOpened():
         send(link, CMD_STOP)
         return "T3_fail_cam"
@@ -211,14 +253,16 @@ def find_box(link):
             mid_x = frame_width // 2
             # 如果摄像头和机械臂偏移：mid_x = frame_width//2 +20
 
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        roi, ox, oy = get_roi(frame)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         mask_box = cv2.inRange(hsv, BOX_LOW, BOX_HIGH)
         contours, _ = cv2.findContours(mask_box, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         have_box = False
         box_cx = 0
 
-        valid_box = [c for c in contours if cv2.contourArea(c) >= MIN_BOX_AREA]
+        # 桶非球形：只卡面积上下限，避免把大块（人/身体）当桶
+        valid_box = [c for c in contours if is_target(c, MIN_BOX_AREA, shape=False)]
         if valid_box:
             max_c = max(valid_box, key=cv2.contourArea)
             M = cv2.moments(max_c)
@@ -226,8 +270,8 @@ def find_box(link):
                 stable_frame = 0
                 continue
             have_box = True
-            box_cx = int(M["m10"] / M["m00"])
-            box_cy = int(M["m01"] / M["m00"])
+            box_cx = int(M["m10"] / M["m00"]) + ox
+            box_cy = int(M["m01"] / M["m00"]) + oy
 
         # 防抖
         if have_box:
@@ -265,7 +309,7 @@ def find_zone(link):
         send(link, CMD_STOP)
         return "T5_fail_task"
     ranges = ZONE_MAP[二维码2.TASK_c]
-    cap = cv2.VideoCapture(0)
+    cap = 二维码2.open_camera()
     if not cap.isOpened():
         send(link, CMD_STOP)
         return "T5_fail_cam"
@@ -287,14 +331,16 @@ def find_zone(link):
             mid_x = frame_width // 2
             # 如果摄像头和机械臂偏移：mid_x = frame_width//2 +20
 
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        roi, ox, oy = get_roi(frame)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         mask_zone = get_mask(hsv, ranges)
         contours, _ = cv2.findContours(mask_zone, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         have_zone = False
         zone_cx = 0
 
-        valid_zone = [c for c in contours if cv2.contourArea(c) >= ZONE_MIN_AREA]
+        # 安置区是圆圈：卡面积上下限 + 圆形度，排除腿/身体
+        valid_zone = [c for c in contours if is_target(c, ZONE_MIN_AREA)]
         if not valid_zone:
             stable_frame = 0
             # 搜索阶段不停车；修正时丢失目标则停车，避免盲动
@@ -308,7 +354,7 @@ def find_zone(link):
         if M["m00"] == 0:
             stable_frame = 0
             continue
-        zone_cx = int(M["m10"] / M["m00"])
+        zone_cx = int(M["m10"] / M["m00"]) + ox
 
        # 首次发现目标，或修正后重新看到目标：先停车，再读稳定后的画面
         if not target_acquired or correction_active:
@@ -374,7 +420,10 @@ def run_task4(link):
         send(link, "4_FAIL")
         return "4_FAIL"
     ranges = COLOR_MAP2[二维码2.TASK_b]
-    cap = cv2.VideoCapture(0)
+    if 二维码2.TASK_b in (4, 5):
+        # 4=浅蓝 5=深蓝：先都按"蓝色总范围"找，后面再按亮部像素占比分深浅
+        ranges = BLUE_ALL_RANGE
+    cap = 二维码2.open_camera()
     if not cap.isOpened():
         send(link, "4_FAIL")
         return "4_FAIL"
@@ -399,10 +448,12 @@ def run_task4(link):
         target_y = int(frame_h * DISK_TARGET_Y_RATIO)
 
         # 识别指定颜色物体
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        roi, ox, oy = get_roi(frame)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         mask = get_mask(hsv, ranges)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        valid = [c for c in contours if cv2.contourArea(c) >= DISK_MIN_AREA]
+        # 转盘物体形状不定：只卡面积上下限，防把大块（人/身体）当目标
+        valid = [c for c in contours if is_target(c, DISK_MIN_AREA, shape=False)]
 
         if not valid:
             # 没找到目标，清零，继续找
@@ -411,14 +462,26 @@ def run_task4(link):
             prev_cy = None
             continue
 
+        # 深蓝/浅蓝：都按蓝色总范围找，再用"亮部像素占比"区分深浅
+        if 二维码2.TASK_b in (4, 5):
+            total = cv2.countNonZero(mask)
+            if total == 0:
+                still_cnt = 0
+                continue
+            bright = cv2.countNonZero(cv2.inRange(hsv, np.array([85, 80, BLUE_LIGHT_V]), np.array([130, 255, 255])))
+            is_light = bright >= total * 0.5
+            if is_light != (二维码2.TASK_b == 4):   # 深浅与任务要求不符，忽略
+                still_cnt = 0
+                continue
+
         # 取最大轮廓，算中心点
         max_c = max(valid, key=cv2.contourArea)
         M = cv2.moments(max_c)
         if M["m00"] == 0:
             still_cnt = 0
             continue
-        cx = int(M["m10"] / M["m00"])
-        cy = int(M["m01"] / M["m00"])
+        cx = int(M["m10"] / M["m00"]) + ox
+        cy = int(M["m01"] / M["m00"]) + oy
 
         # 条件1：中心点落在指定区域（左右离中线±20，纵向在3/4附近±容差）
         in_region = (abs(cx - mid_x) <= DISK_CENTER_X_TOL) and (abs(cy - target_y) <= DISK_Y_TOL)
